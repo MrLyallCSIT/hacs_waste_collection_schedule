@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import re
 import time
 from datetime import date, datetime
 from typing import Any
@@ -18,16 +19,30 @@ TEST_CASES = {
     "uprn_10008535857": {"uprn": "10008535857"},
 }
 
-# Endpoints + headers (mirrors the working integration you found)
+FORM_URI = (
+    "sandbox-publish://AF-Process-ebaa26a2-393c-4a3c-84f5-e61564192a8a/"
+    "AF-Stage-e4c2cb32-db55-4ff5-845c-8b27f87346c4/definition.json"
+)
+FORM_URL = (
+    f"https://my.sandwell.gov.uk/en/AchieveForms/"
+    f"?form_uri={FORM_URI}&redirectlink=/en&cancelRedirectLink=/en&consentMessage=yes"
+)
 SESSION_URL = (
     "https://my.sandwell.gov.uk/authapi/isauthenticated?"
-    "uri=https://my.sandwell.gov.uk/en/AchieveForms/?form_uri=sandbox-publish://AF-Process-ebaa26a2-393c-4a3c-84f5-e61564192a8a/AF-Stage-e4c2cb32-db55-4ff5-845c-8b27f87346c4/definition.json&redirectlink=/en&cancelRedirectLink=/en&consentMessage=yes"
+    f"uri={FORM_URL}"
 )
+TOKEN_URL = "https://my.sandwell.gov.uk/apibroker/issueContextToken"
 API_URL = "https://my.sandwell.gov.uk/apibroker/runLookup"
+
 HEADERS = {
     "Content-Type": "application/json",
     "Accept": "application/json",
-    "User-Agent": "Mozilla/5.0",
+    "User-Agent": (
+        "Mozilla/5.0 (Windows NT 10.0; Win64; x64) "
+        "AppleWebKit/537.36 (KHTML, like Gecko) "
+        "Chrome/131.0.0.0 Safari/537.36"
+    ),
+    "Origin": "https://my.sandwell.gov.uk",
     "X-Requested-With": "XMLHttpRequest",
     "Referer": "https://my.sandwell.gov.uk/fillform/?iframe_id=fillform-frame-1&db_id=",
 }
@@ -51,6 +66,11 @@ ICON_MAP = {
     "Recycling (Blue)": Icons.RECYCLING,
 }
 
+TICKET_RE = re.compile(
+    r'["\']?lookupLoadTicket["\']?\s*[:=]\s*["\']?([A-Za-z0-9._-]+)'
+)
+JWT_RE = re.compile(r"(eyJ[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+)")
+
 
 def _parse_date(d: str) -> date:
     # Sandwell returns dd/mm/YYYY
@@ -58,6 +78,48 @@ def _parse_date(d: str) -> date:
         return datetime.strptime(d, "%d/%m/%Y").date()
     except Exception as e:
         raise ValueError(f"Invalid date from Sandwell: {d}") from e
+
+
+def _get_lookup_context_token(session: requests.Session, sid: str) -> str:
+    form_headers = {
+        "User-Agent": HEADERS["User-Agent"],
+        "Accept": "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8",
+        "Referer": URL,
+    }
+    form_resp = session.get(FORM_URL, headers=form_headers, timeout=30)
+    form_resp.raise_for_status()
+
+    ticket_match = TICKET_RE.search(form_resp.text)
+    if not ticket_match:
+        raise ValueError(
+            "Could not find lookupLoadTicket in Sandwell form response."
+        )
+    lookup_load_ticket = ticket_match.group(1)
+
+    token_params = {
+        "ctxType": "form",
+        "uri": FORM_URI,
+        "lookupLoadTicket": lookup_load_ticket,
+        "app_name": "AF-Renderer::Self",
+        "_": str(int(time.time() * 1000)),
+        "sid": sid,
+    }
+    token_resp = session.get(
+        TOKEN_URL, params=token_params, headers=HEADERS, timeout=30
+    )
+    token_resp.raise_for_status()
+
+    token_data = token_resp.json()
+    if isinstance(token_data, dict):
+        token = token_data.get("lookupContextToken") or token_data.get("token")
+        if not token and isinstance(token_data.get("data"), dict):
+            token = token_data["data"].get("lookupContextToken")
+        if token:
+            return token
+
+    raise ValueError(
+        f"Unexpected issueContextToken response: {token_resp.text[:300]}"
+    )
 
 
 class Source:
@@ -82,7 +144,10 @@ class Source:
                 f"Unexpected auth response (no auth-session): {session_data}"
             )
 
-        # 2) Prepare common payload + params
+        # 2) Exchange lookupLoadTicket for lookupContextToken
+        lookup_context_token = _get_lookup_context_token(session, sid)
+
+        # 3) Prepare common payload + params
         payload: dict[str, Any] = {
             "formValues": {
                 "Property details": {
@@ -99,12 +164,13 @@ class Source:
             "noRetry": "false",
             "getOnlyTokens": "undefined",
             "log_id": "",
+            "lookupContextToken": lookup_context_token,
             "app_name": "AF-Renderer::Self",
             "sid": sid,
             "_": str(int(time.time() * 1000)),  # timestamp
         }
 
-        # 3) Call each lookup id and convert rows -> Collection entries
+        # 4) Call each lookup id and convert rows -> Collection entries
         for lookup_id, date_key, waste_type in LOOKUPS:
             params = {"id": lookup_id, **base_params}
 
